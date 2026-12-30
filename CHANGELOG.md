@@ -2,6 +2,17 @@
 
 Changes for the newer (>2023 / SX / Econiq) Advance S controller support.
 
+## 0.12.1
+
+**Fixes**
+- Short boosts that nobody asked for, and fan speeds or other settings flicking
+  back to old values. The unit never acknowledges commands, so the MQTT library
+  kept all of them and sent them again each time the connection dropped and came
+  back. Commands are now sent once. One issued while the connection is down is
+  sent on reconnect (latest per setting, dropped after 4 minutes).
+- Controls no longer stop working after about 20 commands.
+- Disabling or reloading the integration can no longer freeze Home Assistant.
+
 ## 0.12.0
 
 **New**

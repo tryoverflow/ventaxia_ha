@@ -335,6 +335,10 @@ SLOW_POLL_EVERY = 7     # include the slow topics every Nth cycle (~5 min)
 # brief blips — only report unavailable after this long with no live connection.
 AVAILABILITY_GRACE = 240.0  # seconds
 
+# A command issued while the connection is down is sent on reconnect, unless it
+# has waited longer than this (a surprise boost minutes later is worse than none).
+PENDING_COMMAND_TTL = 240.0  # seconds
+
 
 class VentAxiaMqttCoordinator:
     """Maintain the MQTT-over-TLS-PSK connection and cache published values."""
@@ -352,6 +356,10 @@ class VentAxiaMqttCoordinator:
         self._last_seen: float | None = None
         self._callbacks: set[Callable[[], None]] = set()
         self._client: mqtt.Client | None = None
+        # Latest unsent command per topic, issued while disconnected:
+        # {topic suffix: (payload, monotonic time)}. See _send.
+        self._pending: dict[str, tuple[str, float]] = {}
+        self._send_lock = threading.Lock()
         # Override duration (minutes) used when a mode is selected; settable via
         # the Override Duration number entity.
         self.override_minutes: int = DEFAULT_OVERRIDE_MINUTES
@@ -472,12 +480,17 @@ class VentAxiaMqttCoordinator:
         if self._poll_thread is not None:
             await self.hass.async_add_executor_job(self._poll_thread.join, 5)
             self._poll_thread = None
-        client = self._client
-        self._client = None
+        with self._send_lock:
+            client = self._client
+            self._client = None
+            self._pending.clear()
         if client is not None:
             try:
-                client.loop_stop()
+                # Disconnect first, then stop: loop_stop() joins the network
+                # thread, so it must neither run on the event loop nor wait on a
+                # connection that is still open.
                 await self.hass.async_add_executor_job(client.disconnect)
+                await self.hass.async_add_executor_job(client.loop_stop)
             except Exception:  # pragma: no cover - best effort shutdown
                 _LOGGER.debug("Error during MQTT shutdown", exc_info=True)
 
@@ -567,14 +580,68 @@ class VentAxiaMqttCoordinator:
         if rc not in (0, mqtt.CONNACK_ACCEPTED if hasattr(mqtt, "CONNACK_ACCEPTED") else 0):
             _LOGGER.warning("VentAxia MQTT connect failed: rc=%s", reason_code)
             return
-        self._connected = True
         self._last_seen = time.monotonic()
+        self._flush_pending(client)
         # "#" delivers live telemetry the device pushes on its own cadence; the
         # poll thread fills in current values (and the maintenance/bypass topics
         # the wildcard never serves).
         client.subscribe(f"{self.device_id}/#", qos=0)
         self._poll_wake.set()  # run a full poll now
         self.hass.loop.call_soon_threadsafe(self._notify)
+
+    def _flush_pending(self, client) -> None:
+        """Mark the connection up and send, once, what was commanded while down.
+
+        The lock is held while publishing so a newer command from the event loop
+        cannot be overtaken by the older one stored here.
+        """
+        with self._send_lock:
+            self._connected = True
+            pending, self._pending = self._pending, {}
+            now = time.monotonic()
+            for suffix, (payload, queued_at) in pending.items():
+                if now - queued_at <= PENDING_COMMAND_TTL:
+                    client.publish(f"{self.device_id}/{suffix}", payload, qos=0)
+                    _LOGGER.debug("VentAxia sent after reconnect: %s %s", suffix, payload)
+                    continue
+                _LOGGER.warning(
+                    "VentAxia command dropped, connection was down too long: %s %s",
+                    suffix,
+                    payload,
+                )
+                if suffix == OVERRIDE_TOPIC:
+                    self.hass.loop.call_soon_threadsafe(
+                        self._override_dropped, self._commanded_at
+                    )
+
+    @callback
+    def _override_dropped(self, commanded_at: float) -> None:
+        """Forget the countdown of an override that never reached the unit."""
+        if self._commanded_at != commanded_at:
+            return  # a newer command has been issued since
+        self._local_override_end = None
+        self._save_override_end()
+        self._notify()
+
+    def _send(self, suffix: str, payload: str) -> None:
+        """Send a command to the unit, or keep the latest one until reconnect.
+
+        Always QoS 0. The unit never acknowledges a QoS 1 publish (no PUBACK), so
+        paho would keep every command and send them all again on each reconnect:
+        phantom boosts and old settings coming back.
+        """
+        with self._send_lock:
+            if self._client is None:
+                return
+            self._pending.pop(suffix, None)
+            if self._connected:
+                info = self._client.publish(
+                    f"{self.device_id}/{suffix}", payload, qos=0
+                )
+                if info.rc == mqtt.MQTT_ERR_SUCCESS:
+                    return
+            self._pending[suffix] = (payload, time.monotonic())
+            _LOGGER.debug("VentAxia offline, will send on reconnect: %s", suffix)
 
     def _on_disconnect(self, *args):
         self._connected = False
@@ -1010,7 +1077,7 @@ class VentAxiaMqttCoordinator:
         conf = dict(conf)
         conf["th"] = float(value)
         payload = json.dumps(conf)
-        self._client.publish(f"{self.device_id}/io/erh/conf/wr", payload, qos=1)
+        self._send("io/erh/conf/wr", payload)
         _LOGGER.debug("VentAxia humidity threshold -> %s", payload)
         # Optimistic cache update so the UI reflects the change immediately.
         self._store("io/erh/conf", payload)
@@ -1039,7 +1106,7 @@ class VentAxiaMqttCoordinator:
         sbc = dict(sbc)
         sbc[field] = float(value)
         payload = json.dumps(sbc)
-        self._client.publish(f"{self.device_id}/vent/sbc/wr", payload, qos=1)
+        self._send("vent/sbc/wr", payload)
         _LOGGER.debug("VentAxia summer bypass -> %s", payload)
         self._store("vent/sbc", payload)
         self._notify()
@@ -1067,7 +1134,7 @@ class VentAxiaMqttCoordinator:
         if gtm is None:
             return
         payload = str(gtm)
-        self._client.publish(f"{self.device_id}/vent/daf/wr", payload, qos=1)
+        self._send("vent/daf/wr", payload)
         _LOGGER.debug("VentAxia default airflow -> %s", payload)
         self._store("vent/daf", payload)
         self._notify()
@@ -1092,7 +1159,7 @@ class VentAxiaMqttCoordinator:
         pf = dict(pf)
         pf[PRESET_FLOW_FIELD[direction]] = float(value)
         payload = json.dumps(pf)
-        self._client.publish(f"{self.device_id}/{topic}/wr", payload, qos=1)
+        self._send(f"{topic}/wr", payload)
         _LOGGER.debug("VentAxia fan speed %s %s -> %s", mode, direction, payload)
         self._store(topic, payload)
         self._notify()
@@ -1122,8 +1189,7 @@ class VentAxiaMqttCoordinator:
         if self._client is None:
             return
         payload = json.dumps({"gtm": gtm, "treq": treq})
-        # QoS 1 so a press issued during a brief reconnect is still delivered.
-        self._client.publish(f"{self.device_id}/{OVERRIDE_TOPIC}", payload, qos=1)
+        self._send(OVERRIDE_TOPIC, payload)
         _LOGGER.debug("VentAxia override -> %s", payload)
         # Show the commanded mode in the UI at once; reconciled in current_mode.
         self._commanded_gtm = gtm
@@ -1262,8 +1328,8 @@ class VentAxiaMqttModeSelect(SelectEntity):
 
     @property
     def available(self) -> bool:  # type: ignore[override]
-        # Controls stay pressable across brief reconnects; the command is sent
-        # with QoS 1 and delivered once the socket is back.
+        # Controls stay pressable across brief reconnects; a command
+        # issued meanwhile is kept and sent once the socket is back.
         return True
 
     @property
